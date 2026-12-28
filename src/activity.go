@@ -227,7 +227,7 @@ func (s *Service) fullTransaction(ctx context.Context, n, hash string) (gjson.Re
 type transactionAssets struct {
 	evidence
 	candidates candidates
-	contracts  map[string]bool
+	evm        *evmActivity
 }
 
 // Keep a verified receipt usable when neither provider can supply a trace.
@@ -235,13 +235,13 @@ func (s *Service) transactionAssets(ctx context.Context, n, source string, p gjs
 	var partial *transactionAssets
 	result, err := readNodes(ctx, s, n, func(ctx context.Context) (transactionAssets, error) {
 		ev, e := s.evidence(ctx, n, source, p)
-		v := transactionAssets{evidence: ev, contracts: map[string]bool{}}
+		v := transactionAssets{evidence: ev}
 		if e != nil {
 			return v, e
 		}
 		switch {
 		case chainIDs[n] != 0:
-			v.candidates = parseEVM(n, ev, v.contracts)
+			v.candidates, v.evm = parseEVM(n, ev)
 			if s.cfg.Networks[n].Backup != nil && ev.data.Get("receipt.status").Str != "0x0" && !ev.trace.IsObject() {
 				if partial == nil || ev.traceRetry != nil {
 					partial = &v
@@ -505,41 +505,23 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 	if e != nil {
 		return e
 	}
-	ev, c, contracts := assets.evidence, assets.candidates, assets.contracts
+	ev, c := assets.evidence, assets.candidates
 	// If the scanner matched an address but the evidence doesn't identify its
 	// asset, refresh its known holdings as well as the native currency.
 	for _, a := range p.Get("activity.addresses").Array() {
 		addr, e := canonical(n, a.Str)
-		if e == nil && c[addr] == nil {
+		if e != nil {
+			continue
+		}
+		if assets.evm != nil {
+			assets.evm.markStrong(n, addr)
+		}
+		if c[addr] == nil {
 			c.add(n, addr, "native")
-		}
-	}
-	// Large multi-calls can contain thousands of candidate recipients. Match
-	// them against this network's indexed registrations in one SQLite read.
-	if chainIDs[n] != 0 {
-		addrs := make([]string, 0, len(c))
-		for addr := range c {
-			addrs = append(addrs, addr)
-		}
-		rows, e := s.db.QueryContext(ctx, `SELECT w.address FROM json_each(?) a JOIN watches w ON w.network=? AND w.address=a.value WHERE w.id<=? AND w.start BETWEEN 0 AND ?`, compact(addrs), n, ceiling, ev.height)
-		if e != nil {
-			return e
-		}
-		matches := candidates{}
-		for rows.Next() {
-			var a string
-			if err := rows.Scan(&a); err != nil {
-				rows.Close()
-				return err
+			if assets.evm != nil {
+				assets.evm.addDirectToken(c, n, addr, "native")
 			}
-			matches[a] = c[a]
 		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return e
-		}
-		c = matches
 	}
 	event := M{"height": strconv.FormatInt(ev.height, 10), "tx_id": ev.hash}
 	if source == "chainscanner" {
@@ -548,13 +530,195 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 		event["event_id"] = p.Get("eventId").Str
 		event["broadcast_hash"] = p.Get("hash").Str
 	}
-	type pair struct {
-		id int64
-		t  string
+	obs := "tx/" + ev.hash + "/" + ev.block
+	meta := compact(event)
+	// Large EVM multi-calls can contain thousands of candidate addresses and
+	// dozens of contracts. Match registrations in one SQLite read, then apply
+	// deterministic per-observation priority and caps for jobs and evm_probes.
+	if chainIDs[n] != 0 {
+		addrs := make([]string, 0, len(c))
+		for addr := range c {
+			addrs = append(addrs, addr)
+		}
+		rows, e := s.db.QueryContext(ctx, `SELECT w.id,w.address FROM json_each(?) a JOIN watches w ON w.network=? AND w.address=a.value WHERE w.id<=? AND w.start BETWEEN 0 AND ? ORDER BY w.id`, compact(addrs), n, ceiling, ev.height)
+		if e != nil {
+			return e
+		}
+		var watches []watchedAddr
+		for rows.Next() {
+			var w watchedAddr
+			if err := rows.Scan(&w.id, &w.addr); err != nil {
+				rows.Close()
+				return err
+			}
+			watches = append(watches, w)
+		}
+		e = rows.Err()
+		rows.Close()
+		if e != nil {
+			return e
+		}
+		knownByWatch := make(map[int64][]string, len(watches))
+		inventories := map[int64]bool{}
+		for _, w := range watches {
+			known, e := s.knownTokens(ctx, w.id)
+			if e != nil {
+				return e
+			}
+			knownByWatch[w.id] = known
+			if s.ownerInventoryEnabled(n) {
+				inventories[w.id] = true
+			}
+		}
+		plan := planEVMWork(watches, knownByWatch, assets.evm, c)
+		e = s.atomic(ctx, func(tx *sql.Tx) error {
+			for wid := range inventories {
+				if _, err := tx.ExecContext(ctx, "UPDATE watches SET discovery_due=min(discovery_due,?) WHERE id=?", time.Now().Add(time.Second).UnixMilli(), wid); err != nil {
+					return err
+				}
+			}
+			existingJobs, err := observationPairs(ctx, tx, "SELECT watch,token FROM jobs WHERE observation=?", obs)
+			if err != nil {
+				return err
+			}
+			existingSnaps, err := existingSnapshotsForPlan(ctx, tx, obs, plan.tier1Jobs, plan.tier2Jobs)
+			if err != nil {
+				return err
+			}
+			existingObs := make(map[watchToken]bool, len(existingJobs)+len(existingSnaps))
+			for k := range existingJobs {
+				existingObs[k] = true
+			}
+			for k := range existingSnaps {
+				existingObs[k] = true
+			}
+			totalJobs := len(existingObs)
+			extraKnownCount := 0
+			for k := range existingObs {
+				if !plan.tier1Set[k] {
+					extraKnownCount++
+				}
+			}
+			liveCache := map[int64]bool{}
+			isLive := func(wid int64) (bool, error) {
+				if live, ok := liveCache[wid]; ok {
+					return live, nil
+				}
+				var live bool
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM watches WHERE id=?)", wid).Scan(&live); err != nil {
+					return false, err
+				}
+				liveCache[wid] = live
+				return live, nil
+			}
+			enqueueTarget := func(k watchToken, isKnownFallback bool) error {
+				live, err := isLive(k.id)
+				if err != nil || !live {
+					return err
+				}
+				if !existingObs[k] {
+					if totalJobs >= maxEVMJobsPerTx {
+						return nil
+					}
+					if isKnownFallback && extraKnownCount >= maxEVMKnownTokenJobsPerTx {
+						return nil
+					}
+				}
+				if _, err := tx.ExecContext(ctx, "INSERT INTO assets(watch,token,name) VALUES(?,?,?) ON CONFLICT DO NOTHING", k.id, k.t, k.t); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO sources VALUES(?,?,?,?,?)", k.id, k.t, obs, source, meta); err != nil {
+					return err
+				}
+				if !existingSnaps[k] {
+					if err := queue(ctx, tx, k.id, k.t, source, obs, ev.height, meta); err != nil {
+						return err
+					}
+				}
+				if !existingObs[k] {
+					existingObs[k] = true
+					totalJobs++
+					if isKnownFallback {
+						extraKnownCount++
+					}
+				}
+				return nil
+			}
+			for _, k := range plan.tier1Jobs {
+				if err := enqueueTarget(k, false); err != nil {
+					return err
+				}
+			}
+			for _, k := range plan.tier2Jobs {
+				if err := enqueueTarget(k, true); err != nil {
+					return err
+				}
+			}
+			existingProbes, err := observationPairs(ctx, tx, "SELECT watch,token FROM evm_probes WHERE observation=?", obs)
+			if err != nil {
+				return err
+			}
+			probesByWatch := map[int64]int{}
+			totalProbes := len(existingProbes)
+			fallbackProbes := 0
+			for k := range existingProbes {
+				probesByWatch[k.id]++
+				if !plan.probeTier1Set[k] {
+					fallbackProbes++
+				}
+			}
+			enqueueProbe := func(k watchToken, isFallback bool) error {
+				if existingProbes[k] || existingObs[k] || plan.targetSet[k] {
+					return nil
+				}
+				if totalProbes >= maxEVMProbesPerTx || probesByWatch[k.id] >= maxEVMProbesPerWatch {
+					return nil
+				}
+				if isFallback && fallbackProbes >= maxEVMFallbackProbesPerTx {
+					return nil
+				}
+				res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO evm_probes(watch,token,observation,height,source,event)
+                  SELECT id,?,?,?,?,? FROM watches WHERE id=? AND NOT EXISTS(SELECT 1 FROM assets WHERE watch=? AND token=?)`, k.t, obs, ev.height, source, meta, k.id, k.id, k.t)
+				if err != nil {
+					return err
+				}
+				if rows, err := res.RowsAffected(); err != nil {
+					return err
+				} else if rows > 0 {
+					existingProbes[k] = true
+					totalProbes++
+					probesByWatch[k.id]++
+					if isFallback {
+						fallbackProbes++
+					}
+				}
+				return nil
+			}
+			for _, k := range plan.probeTier1 {
+				if totalProbes >= maxEVMProbesPerTx {
+					break
+				}
+				if err := enqueueProbe(k, false); err != nil {
+					return err
+				}
+			}
+			for _, k := range plan.probeTier2 {
+				if totalProbes >= maxEVMProbesPerTx || fallbackProbes >= maxEVMFallbackProbesPerTx {
+					break
+				}
+				if err := enqueueProbe(k, true); err != nil {
+					return err
+				}
+			}
+			if ev.traceRetry != nil {
+				return nil
+			}
+			return finishInbox(ctx, tx, id)
+		})
+		return errors.Join(e, ev.traceRetry)
 	}
-	targets := map[pair]bool{}
+	targets := map[watchToken]bool{}
 	inventories := map[int64]bool{}
-	matched := map[int64]bool{}
 	for addr, tokens := range c {
 		var wid int64
 		e := s.db.QueryRowContext(ctx, "SELECT id FROM watches WHERE network=? AND address=? AND id<=? AND start BETWEEN 0 AND ?", n, addr, ceiling, ev.height).Scan(&wid)
@@ -562,9 +726,8 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 			return e
 		}
 		if e == nil {
-			matched[wid] = true
 			for t := range tokens {
-				targets[pair{wid, t}] = true
+				targets[watchToken{wid, t}] = true
 			}
 			// Another visible effect (including a fee) cannot exclude an
 			// unlogged change to a second, previously held token.
@@ -573,7 +736,7 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 				return e
 			}
 			for _, t := range known {
-				targets[pair{wid, t}] = true
+				targets[watchToken{wid, t}] = true
 			}
 			if s.ownerInventoryEnabled(n) {
 				inventories[wid] = true
@@ -584,7 +747,7 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 					return e
 				}
 				for _, t := range found {
-					targets[pair{wid, t}] = true
+					targets[watchToken{wid, t}] = true
 				}
 			}
 		}
@@ -594,7 +757,7 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 				return e
 			}
 			for rows.Next() {
-				var p pair
+				var p watchToken
 				if e = rows.Scan(&p.id, &p.t); e != nil {
 					rows.Close()
 					return e
@@ -608,8 +771,6 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 			}
 		}
 	}
-	obs := "tx/" + ev.hash + "/" + ev.block
-	meta := compact(event)
 	e = s.atomic(ctx, func(tx *sql.Tx) error {
 		for id := range inventories {
 			if _, err := tx.ExecContext(ctx, "UPDATE watches SET discovery_due=min(discovery_due,?) WHERE id=?", time.Now().Add(time.Second).UnixMilli(), id); err != nil {
@@ -634,22 +795,50 @@ func (s *Service) routeEvent(ctx context.Context, id, ceiling int64, source, n s
 				return e
 			}
 		}
-		for wid := range matched {
-			for token := range contracts {
-				if targets[pair{wid, token}] {
-					continue
-				}
-				_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO evm_probes(watch,token,observation,height,source,event)
-                  SELECT id,?,?,?,?,? FROM watches WHERE id=? AND NOT EXISTS(SELECT 1 FROM assets WHERE watch=? AND token=?)`, token, obs, ev.height, source, meta, wid, wid, token)
-				if err != nil {
-					return err
-				}
-			}
-		}
 		if ev.traceRetry != nil {
 			return nil
 		}
 		return finishInbox(ctx, tx, id)
 	})
 	return errors.Join(e, ev.traceRetry)
+}
+
+func observationPairs(ctx context.Context, tx *sql.Tx, query, obs string) (map[watchToken]bool, error) {
+	rows, err := tx.QueryContext(ctx, query, obs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[watchToken]bool{}
+	for rows.Next() {
+		var k watchToken
+		if err := rows.Scan(&k.id, &k.t); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
+// Check snapshots via the UNIQUE(watch,token,observation) index rather than
+// scanning the full snapshots table by observation alone.
+func existingSnapshotsForPlan(ctx context.Context, tx *sql.Tx, obs string, lists ...[]watchToken) (map[watchToken]bool, error) {
+	out := map[watchToken]bool{}
+	seen := map[watchToken]bool{}
+	for _, list := range lists {
+		for _, k := range list {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			var found bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM snapshots WHERE watch=? AND token=? AND observation=?)", k.id, k.t, obs).Scan(&found); err != nil {
+				return nil, err
+			}
+			if found {
+				out[k] = true
+			}
+		}
+	}
+	return out, nil
 }

@@ -392,7 +392,8 @@ func finishInbox(ctx context.Context, tx *sql.Tx, id int64) error {
 	return e
 }
 func (s *Service) knownTokens(ctx context.Context, id int64) ([]string, error) {
-	rows, e := s.db.QueryContext(ctx, "SELECT token FROM assets WHERE watch=?", id)
+	rows, e := s.db.QueryContext(ctx, `SELECT token FROM assets WHERE watch=?
+		ORDER BY CASE WHEN token='native' THEN 0 WHEN amount IS NOT NULL AND amount<>'0' THEN 1 ELSE 2 END, token`, id)
 	if e != nil {
 		return nil, e
 	}
