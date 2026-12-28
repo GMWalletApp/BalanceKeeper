@@ -320,3 +320,432 @@ func TestSolanaPartialNotificationFetchesClosedAndNewMints(t *testing.T) {
 		}
 	}
 }
+
+func mockEVMTxRPC(t *testing.T, tx, receipt, trace M, block string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		req := gjson.ParseBytes(b)
+		var res any
+		switch req.Get("method").Str {
+		case "eth_chainId":
+			res = "0x2105"
+		case "eth_blockNumber":
+			res = tx["blockNumber"]
+		case "eth_getTransactionByHash":
+			res = tx
+		case "eth_getTransactionReceipt":
+			res = receipt
+		case "debug_traceTransaction":
+			if trace == nil {
+				json.NewEncoder(w).Encode(M{"id": 1, "jsonrpc": "2.0", "error": M{"code": -32601, "message": "method not supported"}})
+				return
+			}
+			res = trace
+		case "eth_getBlockByNumber":
+			res = M{"number": req.Get("params.0").Str, "hash": block, "timestamp": "0x67b00000"}
+		case "eth_getBalance":
+			res = "0x5"
+		case "eth_call":
+			data := req.Get("params.0.data").Str
+			switch {
+			case strings.HasPrefix(data, "0x313ce567"):
+				res = "0x12"
+			case strings.HasPrefix(data, "0x95d89b41"):
+				res = "0x"
+			default:
+				res = fmt.Sprintf("0x%064x", 42)
+			}
+		default:
+			t.Errorf("unexpected RPC %s", req.Raw)
+		}
+		json.NewEncoder(w).Encode(M{"id": 1, "jsonrpc": "2.0", "result": res})
+	}))
+}
+
+func TestEVMMultiLogProbeAndJobAmplificationBounded(t *testing.T) {
+	// Deterministic mainnet-shaped fixture: 18 watched addresses and a single
+	// 64-log transaction spanning 32 contracts (block 26723748). Prior to the
+	// ADV-22 fix, this shape produced ~49 jobs and ~546 evm_probes.
+	const numWatches = 18
+	watches := make([]string, numWatches)
+	for i := range numWatches {
+		watches[i] = addressFor(0x1000 + i)
+	}
+	knownUSDC := addressFor(0x2000)
+	router := addressFor(0x3000)
+	transferTokens := make([]string, 10)
+	for i := range transferTokens {
+		transferTokens[i] = addressFor(0x4000 + i)
+	}
+	nonTransferContracts := make([]string, 21)
+	for i := range nonTransferContracts {
+		nonTransferContracts[i] = addressFor(0x5000 + i)
+	}
+
+	hash := "0x9152b6f1a87a57cee9dc81a6f3c5340f4bb3b1cd0e7ccaf2529621bd44d1b2c8"
+	block := "0x" + strings.Repeat("c", 64)
+	const blockNum = 26723748
+	blockHex := fmt.Sprintf("0x%x", blockNum)
+	transferLog := func(contract, from, to string) M {
+		return M{
+			"address": contract,
+			"topics":  []string{"0x" + transferTopic, wordAddress(from), wordAddress(to)},
+			"data":    fmt.Sprintf("0x%064x", 100),
+		}
+	}
+	genericTopic := "0x" + strings.Repeat("d", 64)
+
+	logs := make([]M, 0, 64)
+	// 13 direct ERC-20 Transfer logs hitting watches[0..5] across 10 token contracts.
+	type expectedJob struct {
+		watchIdx int
+		token    string
+	}
+	expectedDirect := []expectedJob{{0, "native"}, {0, knownUSDC}}
+	logs = append(logs,
+		transferLog(knownUSDC, watches[0], router),
+		transferLog(transferTokens[0], router, watches[0]),
+		transferLog(transferTokens[1], router, watches[0]),
+	)
+	expectedDirect = append(expectedDirect, expectedJob{0, transferTokens[0]}, expectedJob{0, transferTokens[1]})
+	for i := 1; i <= 5; i++ {
+		t1 := transferTokens[(i*2-2)%len(transferTokens)]
+		t2 := transferTokens[(i*2-1)%len(transferTokens)]
+		logs = append(logs,
+			transferLog(t1, router, watches[i]),
+			transferLog(t2, router, watches[i]),
+		)
+		expectedDirect = append(expectedDirect, expectedJob{i, t1}, expectedJob{i, t2})
+	}
+	// Remaining 51 logs are non-Transfer logs across 21 contracts whose topics
+	// and ABI data words touch all 18 watched addresses.
+	for i := 0; len(logs) < 64; i++ {
+		contract := nonTransferContracts[i%len(nonTransferContracts)]
+		wA := watches[i%numWatches]
+		wB := watches[(i+7)%numWatches]
+		logs = append(logs, M{
+			"address": contract,
+			"topics":  []string{genericTopic, wordAddress(wA)},
+			"data":    "0x" + wordAddress(wB)[2:] + fmt.Sprintf("%064x", i+1),
+		})
+	}
+	if len(logs) != 64 {
+		t.Fatalf("expected 64 logs, got %d", len(logs))
+	}
+
+	tx := M{"hash": hash, "from": watches[0], "to": router, "value": "0x0", "blockNumber": blockHex, "blockHash": block}
+	receipt := M{"transactionHash": hash, "blockHash": block, "blockNumber": blockHex, "logs": logs, "status": "0x1"}
+	mock := mockEVMTxRPC(t, tx, receipt, nil, block)
+	defer mock.Close()
+
+	s := dbService(t, Network{RPC: mock.URL})
+	watchIDs := make([]int64, numWatches)
+	for i, addr := range watches {
+		id := registerActive(t, s, addr)
+		watchIDs[i] = id
+		if _, err := s.db.Exec("INSERT INTO assets(watch,token,name,amount) VALUES(?,'native','ETH','1000'),(?,?,'USDC','500')", id, id, knownUSDC); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	payload := compact(M{"id": 1, "activity": M{"network": "base", "tx_id": hash, "height": 26723748, "addresses": []string{watches[0]}}})
+	if _, err := s.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('chainscanner','adv22-mainnet-shape','d1','base',?,?)", payload, watchIDs[numWatches-1]); err != nil {
+		t.Fatal(err)
+	}
+	step(t, s.nextInbox)
+
+	var jobCount, probeCount int
+	if err := s.db.QueryRow("SELECT count(*) FROM jobs").Scan(&jobCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM evm_probes").Scan(&probeCount); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("18 watches x 64 logs -> jobs=%d (cap %d, baseline 49), evm_probes=%d (cap %d, baseline 546)", jobCount, maxEVMJobsPerTx, probeCount, maxEVMProbesPerTx)
+	if jobCount == 0 || jobCount > maxEVMJobsPerTx || jobCount >= 49 {
+		t.Fatalf("jobs not bounded below baseline 49: got %d (cap %d)", jobCount, maxEVMJobsPerTx)
+	}
+	if probeCount == 0 || probeCount > maxEVMProbesPerTx || probeCount >= 546 {
+		t.Fatalf("evm_probes not bounded below baseline 546: got %d (cap %d)", probeCount, maxEVMProbesPerTx)
+	}
+	var maxPerWatch int
+	if err := s.db.QueryRow("SELECT coalesce(max(c),0) FROM (SELECT count(*) AS c FROM evm_probes GROUP BY watch)").Scan(&maxPerWatch); err != nil {
+		t.Fatal(err)
+	}
+	if maxPerWatch > maxEVMProbesPerWatch {
+		t.Fatalf("per-watch evm_probes exceeded cap: got %d (cap %d)", maxPerWatch, maxEVMProbesPerWatch)
+	}
+	// Every genuinely hit wallet's direct native/Transfer monitoring must remain intact.
+	for _, want := range expectedDirect {
+		var exists bool
+		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs WHERE watch=? AND token=?)", watchIDs[want.watchIdx], want.token).Scan(&exists); err != nil || !exists {
+			t.Fatalf("missing required direct job for watch[%d] token %s (err=%v)", want.watchIdx, want.token, err)
+		}
+	}
+	// Transfer-only contracts must not be cross-probed against unrelated watches.
+	var transferProbes int
+	if err := s.db.QueryRow("SELECT count(*) FROM evm_probes WHERE token=?", transferTokens[0]).Scan(&transferProbes); err != nil || transferProbes != 0 {
+		t.Fatalf("Transfer-only contract should not generate unrelated evm_probes: got %d (err=%v)", transferProbes, err)
+	}
+
+	t.Run("spamTransferFloodPrioritizesNativeAndKnownTokens", func(t *testing.T) {
+		spamHash := "0x" + strings.Repeat("e", 64)
+		spamLogs := make([]M, 0, 120)
+		// 18 watches * 6 distinct spam tokens = 108 spam Transfer logs before the real USDC transfer.
+		for i := range 108 {
+			spamLogs = append(spamLogs, transferLog(addressFor(0x7000+i), router, watches[i%numWatches]))
+		}
+		// Real transfer of already-known USDC for watches[0] placed at the very end.
+		spamLogs = append(spamLogs, transferLog(knownUSDC, router, watches[0]))
+
+		spamTx := M{"hash": spamHash, "from": watches[0], "to": router, "value": "0x0", "blockNumber": blockHex, "blockHash": block}
+		spamReceipt := M{"transactionHash": spamHash, "blockHash": block, "blockNumber": blockHex, "logs": spamLogs, "status": "0x1"}
+		spamMock := mockEVMTxRPC(t, spamTx, spamReceipt, nil, block)
+		defer spamMock.Close()
+
+		ss := dbService(t, Network{RPC: spamMock.URL})
+		ids := make([]int64, numWatches)
+		for i, addr := range watches {
+			ids[i] = registerActive(t, ss, addr)
+			if _, err := ss.db.Exec("INSERT INTO assets(watch,token,name,amount) VALUES(?,'native','ETH','1000'),(?,?,'USDC','500')", ids[i], ids[i], knownUSDC); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := compact(M{"id": 2, "activity": M{"network": "base", "tx_id": spamHash, "height": 26723748, "addresses": []string{watches[0]}}})
+		if _, err := ss.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('chainscanner','adv22-spam','d2','base',?,?)", p, ids[numWatches-1]); err != nil {
+			t.Fatal(err)
+		}
+		step(t, ss.nextInbox)
+
+		var jobs, probes, maxJobsPerWatch int
+		if err := ss.db.QueryRow("SELECT count(*) FROM jobs").Scan(&jobs); err != nil {
+			t.Fatal(err)
+		}
+		if err := ss.db.QueryRow("SELECT count(*) FROM evm_probes").Scan(&probes); err != nil {
+			t.Fatal(err)
+		}
+		if err := ss.db.QueryRow("SELECT coalesce(max(c),0) FROM (SELECT count(*) AS c FROM jobs GROUP BY watch)").Scan(&maxJobsPerWatch); err != nil {
+			t.Fatal(err)
+		}
+		if jobs > maxEVMJobsPerTx {
+			t.Fatalf("spam flood exceeded maxEVMJobsPerTx: got %d (cap %d)", jobs, maxEVMJobsPerTx)
+		}
+		if maxJobsPerWatch > maxEVMDirectTokensPerWatch {
+			t.Fatalf("per-watch direct jobs exceeded cap: got %d (cap %d)", maxJobsPerWatch, maxEVMDirectTokensPerWatch)
+		}
+		if probes > maxEVMProbesPerTx {
+			t.Fatalf("spam flood exceeded maxEVMProbesPerTx: got %d (cap %d)", probes, maxEVMProbesPerTx)
+		}
+		for _, tok := range []string{"native", knownUSDC} {
+			var ok bool
+			if err := ss.db.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs WHERE watch=? AND token=?)", ids[0], tok).Scan(&ok); err != nil || !ok {
+				t.Fatalf("high-priority token %s was crowded out by spam logs", tok)
+			}
+		}
+	})
+}
+
+func TestEVMObservationDeduplicationAndRedelivery(t *testing.T) {
+	hash := "0x" + strings.Repeat("7", 64)
+	block := "0x" + strings.Repeat("8", 64)
+	router := addressFor(0x8001)
+	outToken := addressFor(0x8002)
+	knownToken := addressFor(0x8003)
+	probeContract := addressFor(0x8004)
+	probeUpper := "0x" + strings.ToUpper(probeContract[2:])
+	outUpper := "0x" + strings.ToUpper(outToken[2:])
+
+	// Repeated identical Transfer logs (with mixed hex case), repeated non-Transfer
+	// logs, repeated ABI address words, and matching trace frames.
+	logs := make([]M, 0, 42)
+	for i := range 20 {
+		addr := outToken
+		if i%2 == 1 {
+			addr = outUpper
+		}
+		logs = append(logs, M{
+			"address": addr,
+			"topics":  []string{"0x" + transferTopic, wordAddress(router), wordAddress(walletA)},
+			"data":    fmt.Sprintf("0x%064x", 10),
+		})
+	}
+	logs = append(logs, M{
+		"address": knownToken,
+		"topics":  []string{"0x" + transferTopic, wordAddress(router), wordAddress(walletA)},
+		"data":    fmt.Sprintf("0x%064x", 5),
+	})
+	customTopic := "0x" + strings.Repeat("9", 64)
+	for i := range 20 {
+		addr := probeContract
+		if i%2 == 1 {
+			addr = probeUpper
+		}
+		logs = append(logs, M{
+			"address": addr,
+			"topics":  []string{customTopic, wordAddress(walletA), wordAddress(walletA)},
+			"data":    "0x" + wordAddress(walletA)[2:] + wordAddress(walletA)[2:],
+		})
+	}
+	tx := M{"hash": hash, "from": walletB, "to": router, "value": "0x0", "blockNumber": "0xa", "blockHash": block}
+	receipt := M{"transactionHash": hash, "blockHash": block, "blockNumber": "0xa", "logs": logs, "status": "0x1"}
+	trace := M{"type": "CALL", "from": walletB, "to": router, "calls": []M{
+		{"type": "CALL", "from": router, "to": probeContract, "input": "0x40c10f19" + wordAddress(walletA)[2:] + wordAddress(walletA)[2:]},
+		{"type": "CALL", "from": router, "to": probeUpper, "input": "0x40c10f19" + wordAddress(walletA)[2:]},
+	}}
+
+	mock := mockEVMTxRPC(t, tx, receipt, trace, block)
+	defer mock.Close()
+
+	s := dbService(t, Network{RPC: mock.URL})
+	widA := registerActive(t, s, walletA)
+	if _, err := s.db.Exec("INSERT INTO assets(watch,token,name,amount) VALUES(?,?,'KNOWN','10')", widA, knownToken); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delivery 1: ChainScanner.
+	p1 := compact(M{"id": 100, "activity": M{"network": "base", "tx_id": hash, "height": 10, "addresses": []string{walletA}}})
+	if _, err := s.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('chainscanner','dup-1','dig1','base',?,?)", p1, widA); err != nil {
+		t.Fatal(err)
+	}
+	step(t, s.nextInbox)
+
+	var jobs1, probes1, sources1 int
+	if err := s.db.QueryRow("SELECT count(*) FROM jobs").Scan(&jobs1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM evm_probes").Scan(&probes1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM sources").Scan(&sources1); err != nil {
+		t.Fatal(err)
+	}
+	// walletA should have exactly 2 jobs (outToken, knownToken) and 2 probes (probeContract, router).
+	if jobs1 != 2 || probes1 != 2 || sources1 != 2 {
+		t.Fatalf("unexpected deduplicated counts: jobs=%d probes=%d sources=%d", jobs1, probes1, sources1)
+	}
+
+	// Delivery 2: Broadcaster delivers the exact same observation before jobs/probes drain.
+	p2 := compact(M{"schemaVersion": 1, "eventId": "ev-dup-2", "family": "evm", "network": "8453", "event": "broadcast.included", "hash": hash, "txHash": hash})
+	if _, err := s.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('broadcaster','dup-2','dig2','base',?,?)", p2, widA); err != nil {
+		t.Fatal(err)
+	}
+	step(t, s.nextInbox)
+
+	var jobs2, probes2, sources2 int
+	if err := s.db.QueryRow("SELECT count(*) FROM jobs").Scan(&jobs2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM evm_probes").Scan(&probes2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM sources").Scan(&sources2); err != nil {
+		t.Fatal(err)
+	}
+	if jobs2 != jobs1 || probes2 != probes1 || sources2 != 4 {
+		t.Fatalf("redelivery duplicated jobs/probes: jobs=%d probes=%d sources=%d", jobs2, probes2, sources2)
+	}
+
+	// Drain jobs into snapshots, then redeliver the same observation again:
+	// already-snapshotted pairs must not be re-queued into jobs.
+	drain(t, s.nextJob)
+	p3 := compact(M{"schemaVersion": 1, "eventId": "ev-dup-3", "family": "evm", "network": "8453", "event": "broadcast.included", "hash": hash, "txHash": hash})
+	if _, err := s.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('broadcaster','dup-3','dig3','base',?,?)", p3, widA); err != nil {
+		t.Fatal(err)
+	}
+	step(t, s.nextInbox)
+
+	var jobs3, snaps3, probes3 int
+	if err := s.db.QueryRow("SELECT count(*) FROM jobs").Scan(&jobs3); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM snapshots").Scan(&snaps3); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM evm_probes").Scan(&probes3); err != nil {
+		t.Fatal(err)
+	}
+	if jobs3 != 0 || snaps3 != 2 || probes3 != probes1 {
+		t.Fatalf("post-snapshot redelivery mutated queues: jobs=%d snaps=%d probes=%d", jobs3, snaps3, probes3)
+	}
+}
+
+func TestEVMNormalBatchAirdropAndMultiTokenSweepPreserved(t *testing.T) {
+	block := "0x" + strings.Repeat("5", 64)
+	router := addressFor(0x9000)
+	transferLog := func(contract, from, to string) M {
+		return M{
+			"address": contract,
+			"topics":  []string{"0x" + transferTopic, wordAddress(from), wordAddress(to)},
+			"data":    fmt.Sprintf("0x%064x", 7),
+		}
+	}
+
+	t.Run("multiTokenSweepSingleWallet", func(t *testing.T) {
+		hash := "0x" + strings.Repeat("1", 64)
+		logs := make([]M, 12)
+		for i := range 12 {
+			logs[i] = transferLog(addressFor(0x9100+i), router, walletA)
+		}
+		tx := M{"hash": hash, "from": walletA, "to": router, "value": "0x0", "blockNumber": "0xa", "blockHash": block}
+		receipt := M{"transactionHash": hash, "blockHash": block, "blockNumber": "0xa", "logs": logs, "status": "0x1"}
+		mock := mockEVMTxRPC(t, tx, receipt, nil, block)
+		defer mock.Close()
+
+		s := dbService(t, Network{RPC: mock.URL})
+		wid := registerActive(t, s, walletA)
+		p := compact(M{"id": 1, "activity": M{"network": "base", "tx_id": hash, "height": 10, "addresses": []string{walletA}}})
+		if _, err := s.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('chainscanner','sweep-1','ds1','base',?,?)", p, wid); err != nil {
+			t.Fatal(err)
+		}
+		step(t, s.nextInbox)
+
+		var jobs int
+		if err := s.db.QueryRow("SELECT count(*) FROM jobs WHERE watch=?", wid).Scan(&jobs); err != nil {
+			t.Fatal(err)
+		}
+		if jobs != 13 { // 12 ERC-20 tokens + native
+			t.Fatalf("expected all 13 sweep jobs (12 tokens + native), got %d", jobs)
+		}
+	})
+
+	t.Run("batchAirdrop32Watches", func(t *testing.T) {
+		hash := "0x" + strings.Repeat("2", 64)
+		token := addressFor(0x9200)
+		logs := make([]M, 32)
+		addrs := make([]string, 32)
+		for i := range 32 {
+			addrs[i] = addressFor(0x9300 + i)
+			logs[i] = transferLog(token, router, addrs[i])
+		}
+		tx := M{"hash": hash, "from": router, "to": router, "value": "0x0", "blockNumber": "0xa", "blockHash": block}
+		receipt := M{"transactionHash": hash, "blockHash": block, "blockNumber": "0xa", "logs": logs, "status": "0x1"}
+		mock := mockEVMTxRPC(t, tx, receipt, nil, block)
+		defer mock.Close()
+
+		s := dbService(t, Network{RPC: mock.URL})
+		ids := make([]int64, 32)
+		for i, a := range addrs {
+			ids[i] = registerActive(t, s, a)
+		}
+		p := compact(M{"id": 2, "activity": M{"network": "base", "tx_id": hash, "height": 10, "addresses": addrs}})
+		if _, err := s.db.Exec("INSERT INTO inbox(source,identity,digest,network,payload,ceiling) VALUES('chainscanner','airdrop-32','da32','base',?,?)", p, ids[31]); err != nil {
+			t.Fatal(err)
+		}
+		step(t, s.nextInbox)
+
+		for i, wid := range ids {
+			var ok bool
+			if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs WHERE watch=? AND token=?)", wid, token).Scan(&ok); err != nil || !ok {
+				t.Fatalf("airdrop recipient %d missed direct transfer job", i)
+			}
+		}
+		var probes int
+		if err := s.db.QueryRow("SELECT count(*) FROM evm_probes").Scan(&probes); err != nil {
+			t.Fatal(err)
+		}
+		if probes > maxEVMFallbackProbesPerTx {
+			t.Fatalf("airdrop probes exceeded fallback cap: got %d (cap %d)", probes, maxEVMFallbackProbesPerTx)
+		}
+	})
+}
